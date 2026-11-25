@@ -115,6 +115,48 @@ function _registerPublicHandlers(socket, emit) {
   });
 }
 
+// ---- Closing a socket for good ----
+// socket.io emits 'disconnect' only for a socket that was connected, so the
+// 'disconnect' handlers below never clear the heartbeat of a socket that never
+// connected (an address nothing listens on, a server that refused it): close()
+// does, whether it connected or not. It disconnects the socket (which stops
+// its reconnecting; a connected one emits 'disconnect' first, resetting the
+// stores and rejecting the initial waits as before), takes off every listener
+// this module and waitForStores put on the socket and its manager, settles the
+// initial waits still pending (their timers cleared) and drops the callbacks
+// registered through on().
+function _createClose({ socket, heartbeatInterval, managerHandlers, callbacks }) {
+  const closeListeners = [];
+  let closed = false;
+
+  function onClose(listener) {
+    if (closed) {
+      listener();
+      return;
+    }
+    closeListeners.push(listener);
+  }
+
+  function close() {
+    if (closed) { return; }
+    closed = true;
+    clearInterval(heartbeatInterval);
+    socket.disconnect();
+    for (const [event, handler] of managerHandlers) {
+      socket.io.off(event, handler);
+    }
+    socket.off();
+    for (const listener of closeListeners.splice(0)) {
+      try { listener(); } catch (e) { console.error('Error in a close listener:', e.message); }
+    }
+    for (const event of Object.keys(callbacks)) {
+      delete callbacks[event];
+    }
+  }
+
+  return { close, onClose };
+}
+
 export function setupSocket(config) {
   const socket = io(config.socketUrl, {
     auth: { authorization: `Bearer ${config.apiKey}` },
@@ -179,28 +221,33 @@ export function setupSocket(config) {
     emit('disconnect', reason);
   });
 
-  socket.io.on('reconnect_attempt', (attempt) => {
-    console.log(`Reconnect attempt #${attempt}`);
-    emit('reconnect_attempt', attempt);
-  });
-
-  socket.io.on('reconnect', () => {
-    emit('reconnect', null);
-  });
-
-  socket.io.on('reconnect_error', (err) => {
-    console.log('Reconnect error:', err.message);
-    errorCount.count += 1;
-    if (errorCount.count >= 3) {
-      resetPools();
-      resetCoins();
-      resetChains();
-      resetWallets();
-      resetUserShares();
-      resetOrderBooks();
-    }
-    emit('reconnect_error', err);
-  });
+  // The manager's handlers, kept so close() can take them off (socket.io-client
+  // keeps the first manager of an address for the life of the process).
+  const managerHandlers = [
+    ['reconnect_attempt', (attempt) => {
+      console.log(`Reconnect attempt #${attempt}`);
+      emit('reconnect_attempt', attempt);
+    }],
+    ['reconnect', () => {
+      emit('reconnect', null);
+    }],
+    ['reconnect_error', (err) => {
+      console.log('Reconnect error:', err.message);
+      errorCount.count += 1;
+      if (errorCount.count >= 3) {
+        resetPools();
+        resetCoins();
+        resetChains();
+        resetWallets();
+        resetUserShares();
+        resetOrderBooks();
+      }
+      emit('reconnect_error', err);
+    }],
+  ];
+  for (const [event, handler] of managerHandlers) {
+    socket.io.on(event, handler);
+  }
 
   socket.on('error', (err) => {
     console.log('Socket error:', err.message);
@@ -336,8 +383,12 @@ export function setupSocket(config) {
     socket.leave('private');
   }
 
+  const { close, onClose } = _createClose({ socket, heartbeatInterval, managerHandlers, callbacks });
+
   return {
     socket,
+    close,
+    onClose,
     on,
     off,
     joinCandlesticks,
@@ -416,25 +467,29 @@ export function setupPublicSocket(config, requestedStores) {
     emit('disconnect', reason);
   });
 
-  socket.io.on('reconnect_attempt', (attempt) => {
-    console.log(`Reconnect attempt #${attempt}`);
-    emit('reconnect_attempt', attempt);
-  });
-
-  socket.io.on('reconnect', () => {
-    emit('reconnect', null);
-  });
-
-  socket.io.on('reconnect_error', (err) => {
-    console.log('Reconnect error:', err.message);
-    errorCount.count += 1;
-    if (errorCount.count >= 3) {
-      for (const store of _requestedStores) {
-        if (_storeResetMap[store]) { _storeResetMap[store](); }
+  // The manager's handlers, kept so close() can take them off.
+  const managerHandlers = [
+    ['reconnect_attempt', (attempt) => {
+      console.log(`Reconnect attempt #${attempt}`);
+      emit('reconnect_attempt', attempt);
+    }],
+    ['reconnect', () => {
+      emit('reconnect', null);
+    }],
+    ['reconnect_error', (err) => {
+      console.log('Reconnect error:', err.message);
+      errorCount.count += 1;
+      if (errorCount.count >= 3) {
+        for (const store of _requestedStores) {
+          if (_storeResetMap[store]) { _storeResetMap[store](); }
+        }
       }
-    }
-    emit('reconnect_error', err);
-  });
+      emit('reconnect_error', err);
+    }],
+  ];
+  for (const [event, handler] of managerHandlers) {
+    socket.io.on(event, handler);
+  }
 
   socket.on('error', (err) => {
     console.log('Socket error:', err.message);
@@ -481,8 +536,12 @@ export function setupPublicSocket(config, requestedStores) {
     socket.emit('leave_candlesticks', { pair, timeframe });
   }
 
+  const { close, onClose } = _createClose({ socket, heartbeatInterval, managerHandlers, callbacks });
+
   return {
     socket,
+    close,
+    onClose,
     on,
     off,
     requestStores,

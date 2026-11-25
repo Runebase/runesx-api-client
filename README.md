@@ -612,8 +612,8 @@ process.on('SIGINT', () => {
 | Method | Description |
 |--------|-------------|
 | `createRunesXClient(options)` | Create a client instance |
-| `initialize()` | Connect WebSocket, wait for initial data. Returns `{ pools, coins, chains, wallets, userShares }` |
-| `disconnect()` | Disconnect WebSocket |
+| `initialize()` | Connect WebSocket, wait for initial data. Returns `{ pools, coins, chains, wallets, userShares }`. Called again (a retry after a failed call), it closes the earlier socket first |
+| `disconnect()` | Close the WebSocket for good: its reconnecting, heartbeat timer and listeners stop, also for a socket that never connected; a pending `initialize()` rejects. Call `initialize()` again to reconnect |
 | `getSocket()` | Get raw Socket.IO instance |
 
 ### Store Accessors (Real-time Data)

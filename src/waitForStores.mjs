@@ -6,7 +6,11 @@ import { userSharesStore, getUserShares } from './store/userSharesStore.mjs';
 import { orderbookStore, getAllOrderBooks } from './store/orderbookStore.mjs';
 import { getMarkets } from './store/marketStore.mjs';
 
-export function waitForStores(socket) {
+// onClose(listener): the socket handler's (socket.mjs), called when the client
+// closes the socket for good (disconnect(), or a second initialize()): each wait
+// still pending is rejected there, its timer cleared (a socket that never
+// connected emits no 'disconnect').
+export function waitForStores(socket, onClose = () => {}) {
   // Function to wait for poolStore to be populated
   const waitForPools = () => {
     return new Promise((resolve, reject) => {
@@ -38,6 +42,11 @@ export function waitForStores(socket) {
         console.error('Socket disconnected:', reason);
         clearTimeout(timeout);
         reject(new Error('Socket disconnected before receiving initial pool data'));
+      });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error('Socket closed before receiving initial pool data'));
       });
     });
   };
@@ -74,6 +83,11 @@ export function waitForStores(socket) {
         clearTimeout(timeout);
         reject(new Error('Socket disconnected before receiving initial coin data'));
       });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error('Socket closed before receiving initial coin data'));
+      });
     });
   };
 
@@ -108,6 +122,11 @@ export function waitForStores(socket) {
         console.error('Socket disconnected:', reason);
         clearTimeout(timeout);
         reject(new Error('Socket disconnected before receiving initial chain data'));
+      });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error('Socket closed before receiving initial chain data'));
       });
     });
   };
@@ -144,6 +163,11 @@ export function waitForStores(socket) {
         clearTimeout(timeout);
         reject(new Error('Socket disconnected before receiving initial wallet data'));
       });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error('Socket closed before receiving initial wallet data'));
+      });
     });
   };
 
@@ -179,6 +203,11 @@ export function waitForStores(socket) {
         clearTimeout(timeout);
         reject(new Error('Socket disconnected before receiving initial user shares data'));
       });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error('Socket closed before receiving initial user shares data'));
+      });
     });
   };
 
@@ -211,6 +240,11 @@ export function waitForStores(socket) {
         console.error('Socket disconnected:', reason);
         clearTimeout(timeout);
         reject(new Error('Socket disconnected before receiving initial orderbook data'));
+      });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error('Socket closed before receiving initial orderbook data'));
       });
     });
   };
@@ -257,7 +291,7 @@ const _storeDefinitions = {
   },
 };
 
-export function waitForSelectiveStores(socket, requestedStores) {
+export function waitForSelectiveStores(socket, requestedStores, onClose = () => {}) {
   const promises = [];
 
   for (const storeName of requestedStores) {
@@ -296,6 +330,11 @@ export function waitForSelectiveStores(socket, requestedStores) {
       socket.on('disconnect', () => {
         clearTimeout(timeout);
         reject(new Error(`Socket disconnected before receiving initial ${storeName} data`));
+      });
+
+      onClose(() => {
+        clearTimeout(timeout);
+        reject(new Error(`Socket closed before receiving initial ${storeName} data`));
       });
     });
 

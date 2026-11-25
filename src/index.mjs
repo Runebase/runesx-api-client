@@ -21,20 +21,37 @@ export function createRunesXClient(options = {}) {
   let initialized = false;
   const api = createApi(config);
 
+  // Closes the socket an earlier initialize() or initializePublic() made, if
+  // any, for good: its reconnecting and its heartbeat timer stop, whether it
+  // ever connected or not (socket.mjs `close`).
+  function closeSocket() {
+    initialized = false;
+    if (socketHandler) {
+      const handler = socketHandler;
+      socketHandler = null;
+      handler.close();
+    }
+  }
+
   async function initialize() {
     if (!config.apiKey) {
       throw new Error('API_KEY is required');
     }
-    socketHandler = setupSocket(config);
-    const { pools, coins, chains, wallets, userShares, orderbooks } = await waitForStores(socketHandler.socket);
-    initialized = true;
+    // A second call (a retry after a failed one) leaves one socket, not two.
+    closeSocket();
+    const handler = setupSocket(config);
+    socketHandler = handler;
+    const { pools, coins, chains, wallets, userShares, orderbooks } = await waitForStores(handler.socket, handler.onClose);
+    initialized = socketHandler === handler;
     return { pools, coins, chains, wallets, userShares, orderbooks };
   }
 
   async function initializePublic({ stores = ['pools', 'coins'] } = {}) {
-    socketHandler = setupPublicSocket(config, stores);
-    const storeData = await waitForSelectiveStores(socketHandler.socket, stores);
-    initialized = true;
+    closeSocket();
+    const handler = setupPublicSocket(config, stores);
+    socketHandler = handler;
+    const storeData = await waitForSelectiveStores(handler.socket, stores, handler.onClose);
+    initialized = socketHandler === handler;
     return storeData;
   }
 
@@ -51,7 +68,7 @@ export function createRunesXClient(options = {}) {
     requestStores: (additionalStores) => {
       ensureInitialized();
       socketHandler.requestStores(additionalStores);
-      return waitForSelectiveStores(socketHandler.socket, additionalStores);
+      return waitForSelectiveStores(socketHandler.socket, additionalStores, socketHandler.onClose);
     },
 
     // Raw socket access
@@ -204,10 +221,11 @@ export function createRunesXClient(options = {}) {
     },
 
     // ---- Disconnect ----
+    // Closes the socket for good (its heartbeat timer and listeners included,
+    // also for a socket that never connected) and forgets it: the client is
+    // not initialized until initialize() or initializePublic() runs again.
     disconnect: () => {
-      if (socketHandler) {
-        socketHandler.socket.disconnect();
-      }
+      closeSocket();
     },
   };
 }
