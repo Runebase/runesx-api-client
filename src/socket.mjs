@@ -115,32 +115,147 @@ function _registerPublicHandlers(socket, emit) {
   });
 }
 
+// ---- Keeping the connection: the heartbeat, and the reconnects socket.io-client doesn't make ----
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const RECONNECT_FIRST_DELAY_MS = 1_000;
+const RECONNECT_MAX_DELAY_MS = 5 * 60_000;
+const RECONNECT_STABLE_MS = 60_000;
+
+// The heartbeat: a 'ping' every 30 s while the socket is connected. It starts
+// at every 'connect' (the one running cleared first, so never two) and stops at
+// every 'disconnect' and at close(); a socket that never connected has none.
+//
+// The reconnects: socket.io-client reconnects by itself after a lost connection
+// (transport close, ping timeout: its own delays, 1 to 5 s), but never after a
+// disconnect the server made on purpose (reason 'io server disconnect') nor
+// after a connection the server refused (a 'connect_error' that leaves the
+// socket inactive: its middleware said no, e.g. a connection limit or an
+// internal error). For those two, once the socket has connected at least once,
+// the client calls socket.connect() itself after a delay:
+//   - the first delay is 1 s, and each such event in a row doubles it, up to
+//     5 minutes: 1, 2, 4, 8 ... 256, 300, 300 s;
+//   - the delay goes back to 1 s only once a connection has stayed up for 60 s.
+//     A connect alone doesn't reset it, so a server that disconnects the client
+//     right after every connect sees the delays grow. 60 s is twelve times
+//     socket.io-client's own longest delay and longer than anything that
+//     happens at a connection's start (the middleware, the joins, the initial
+//     data); a server that drops every connection after a minute or more sees
+//     at most one reconnect a minute.
+//   - close() (the client's disconnect(), a second initialize()) cancels a
+//     pending reconnect and none is made after it; a disconnect the client asked
+//     for ('io client disconnect') is never reconnected.
+// Every other disconnect reason is left to socket.io-client's own reconnection
+// (never two reconnects for one disconnect). Before the first connect a refusal
+// is the caller's to handle: initialize() rejects at the first connect error.
+function _keepConnection(socket) {
+  let heartbeat = null;
+  let reconnectTimer = null;
+  let stableTimer = null;
+  let delay = RECONNECT_FIRST_DELAY_MS;
+  let hasConnected = false;
+  let stopped = false;
+
+  function stopHeartbeat() {
+    clearInterval(heartbeat);
+    heartbeat = null;
+  }
+
+  function stopStableTimer() {
+    clearTimeout(stableTimer);
+    stableTimer = null;
+  }
+
+  function cancelReconnect() {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  function scheduleReconnect(why) {
+    if (stopped || reconnectTimer) { return; }
+    const wait = delay;
+    delay = Math.min(delay * 2, RECONNECT_MAX_DELAY_MS);
+    console.log(`${why}: reconnecting in ${wait / 1000}s`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!stopped && !socket.connected) {
+        socket.connect();
+      }
+    }, wait);
+  }
+
+  socket.on('connect', () => {
+    hasConnected = true;
+    cancelReconnect();
+    stopHeartbeat();
+    heartbeat = setInterval(() => {
+      if (socket.connected) {
+        socket.emit('ping');
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    stopStableTimer();
+    stableTimer = setTimeout(() => {
+      stableTimer = null;
+      delay = RECONNECT_FIRST_DELAY_MS;
+    }, RECONNECT_STABLE_MS);
+  });
+
+  socket.on('disconnect', (reason) => {
+    stopHeartbeat();
+    stopStableTimer();
+    if (reason === 'io server disconnect') {
+      scheduleReconnect('The server closed the connection');
+    }
+  });
+
+  socket.on('connect_error', (err) => {
+    if (hasConnected && !socket.active) {
+      scheduleReconnect(`The server refused the connection (${err.message})`);
+    }
+  });
+
+  function stop() {
+    stopped = true;
+    stopHeartbeat();
+    stopStableTimer();
+    cancelReconnect();
+  }
+
+  return { stop };
+}
+
 // ---- Closing a socket for good ----
-// socket.io emits 'disconnect' only for a socket that was connected, so the
-// 'disconnect' handlers below never clear the heartbeat of a socket that never
-// connected (an address nothing listens on, a server that refused it): close()
-// does, whether it connected or not. It disconnects the socket (which stops
-// its reconnecting; a connected one emits 'disconnect' first, resetting the
-// stores and rejecting the initial waits as before), takes off every listener
-// this module and waitForStores put on the socket and its manager, settles the
-// initial waits still pending (their timers cleared) and drops the callbacks
-// registered through on().
-function _createClose({ socket, heartbeatInterval, managerHandlers, callbacks }) {
+// socket.io emits 'disconnect' only for a socket that was connected: close()
+// stops the heartbeat and any pending reconnect whether it connected or not.
+// It disconnects the socket (which stops socket.io-client's reconnecting; a
+// connected one emits 'disconnect' first, resetting the stores and rejecting
+// the initial waits as before), takes off every listener this module and
+// waitForStores put on the socket and its manager, settles the initial waits
+// still pending (their timers cleared) and drops the callbacks registered
+// through on().
+function _createClose({ socket, keeper, managerHandlers, callbacks }) {
   const closeListeners = [];
   let closed = false;
 
+  // Returns a function that takes the listener off again (a wait that settled
+  // before the close no longer needs it).
   function onClose(listener) {
     if (closed) {
       listener();
-      return;
+      return () => {};
     }
     closeListeners.push(listener);
+    return () => {
+      const index = closeListeners.indexOf(listener);
+      if (index !== -1) {
+        closeListeners.splice(index, 1);
+      }
+    };
   }
 
   function close() {
     if (closed) { return; }
     closed = true;
-    clearInterval(heartbeatInterval);
+    keeper.stop();
     socket.disconnect();
     for (const [event, handler] of managerHandlers) {
       socket.io.off(event, handler);
@@ -181,12 +296,6 @@ export function setupSocket(config) {
     }
   }
 
-  const heartbeatInterval = setInterval(() => {
-    if (socket.connected) {
-      socket.emit('ping');
-    }
-  }, 30000);
-
   socket.on('connect', () => {
     socket.emit('join_public');
     socket.emit('join_private');
@@ -211,7 +320,6 @@ export function setupSocket(config) {
 
   socket.on('disconnect', (reason) => {
     console.log('Disconnected from Socket.IO server:', reason);
-    clearInterval(heartbeatInterval);
     resetPools();
     resetCoins();
     resetChains();
@@ -383,7 +491,10 @@ export function setupSocket(config) {
     socket.leave('private');
   }
 
-  const { close, onClose } = _createClose({ socket, heartbeatInterval, managerHandlers, callbacks });
+  // The heartbeat and the reconnects socket.io-client doesn't make
+  // (_keepConnection), its listeners after the handler's own.
+  const keeper = _keepConnection(socket);
+  const { close, onClose } = _createClose({ socket, keeper, managerHandlers, callbacks });
 
   return {
     socket,
@@ -435,12 +546,6 @@ export function setupPublicSocket(config, requestedStores) {
     }
   }
 
-  const heartbeatInterval = setInterval(() => {
-    if (socket.connected) {
-      socket.emit('ping');
-    }
-  }, 30000);
-
   socket.on('connect', () => {
     socket.emit('join_public_selective', { stores: [..._requestedStores] });
     errorCount.count = 0;
@@ -460,7 +565,6 @@ export function setupPublicSocket(config, requestedStores) {
 
   socket.on('disconnect', (reason) => {
     console.log('Disconnected from Socket.IO server:', reason);
-    clearInterval(heartbeatInterval);
     for (const store of _requestedStores) {
       if (_storeResetMap[store]) { _storeResetMap[store](); }
     }
@@ -536,7 +640,10 @@ export function setupPublicSocket(config, requestedStores) {
     socket.emit('leave_candlesticks', { pair, timeframe });
   }
 
-  const { close, onClose } = _createClose({ socket, heartbeatInterval, managerHandlers, callbacks });
+  // The heartbeat and the reconnects socket.io-client doesn't make
+  // (_keepConnection), its listeners after the handler's own.
+  const keeper = _keepConnection(socket);
+  const { close, onClose } = _createClose({ socket, keeper, managerHandlers, callbacks });
 
   return {
     socket,

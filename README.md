@@ -402,6 +402,14 @@ client.off('pools_updated');
 | `reconnect` | `null` | Successfully reconnected |
 | `error` | `error` | Socket error |
 
+#### Connection Behaviour
+
+- **A lost connection** (an outage, a restart, a ping timeout) is reconnected by socket.io-client itself, every 1 to 5 seconds, for as long as it takes.
+- **A disconnect the server makes on purpose** (`disconnect` with reason `io server disconnect`), and **a connection the server refuses** after the socket has connected once (a `connect_error` from the server's middleware), are never reconnected by socket.io-client: the client reconnects them itself after a delay. The first delay is 1 second, each such event in a row doubles it, up to 5 minutes (1, 2, 4 … 256, 300, 300 s). The delay goes back to 1 second only once a connection has stayed up for 60 seconds: a connect alone doesn't reset it, so a server that disconnects the client right after every connect sees the delays grow.
+- **On every (re)connection** the client joins its rooms again (the server resends the initial data) and starts its heartbeat, a `ping` every 30 seconds while connected (one at a time).
+- **`disconnect()`** (or a second `initialize()`) closes the socket for good: socket.io-client's reconnecting, a pending reconnect of the client's own and the heartbeat all stop.
+- `initialize()`'s and `initializePublic()`'s initial waits reject at the first connect error or disconnect, or after 30 seconds; however they settle, they leave no listener on the socket.
+
 ### Socket Convenience Methods
 
 #### Candlestick Subscriptions
@@ -613,7 +621,7 @@ process.on('SIGINT', () => {
 |--------|-------------|
 | `createRunesXClient(options)` | Create a client instance |
 | `initialize()` | Connect WebSocket, wait for initial data. Returns `{ pools, coins, chains, wallets, userShares }`. Called again (a retry after a failed call), it closes the earlier socket first |
-| `disconnect()` | Close the WebSocket for good: its reconnecting, heartbeat timer and listeners stop, also for a socket that never connected; a pending `initialize()` rejects. Call `initialize()` again to reconnect |
+| `disconnect()` | Close the WebSocket for good: its reconnecting (a pending reconnect after a server's own disconnect included), heartbeat timer and listeners stop, also for a socket that never connected; a pending `initialize()` rejects. Call `initialize()` again to reconnect. See [Connection Behaviour](#connection-behaviour) |
 | `getSocket()` | Get raw Socket.IO instance |
 
 ### Store Accessors (Real-time Data)

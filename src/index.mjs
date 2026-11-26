@@ -221,9 +221,10 @@ export function createRunesXClient(options = {}) {
     },
 
     // ---- Disconnect ----
-    // Closes the socket for good (its heartbeat timer and listeners included,
-    // also for a socket that never connected) and forgets it: the client is
-    // not initialized until initialize() or initializePublic() runs again.
+    // Closes the socket for good (its heartbeat timer, a pending reconnect after
+    // a server's own disconnect and its listeners included, also for a socket
+    // that never connected) and forgets it: the client is not initialized until
+    // initialize() or initializePublic() runs again.
     disconnect: () => {
       closeSocket();
     },
